@@ -36,7 +36,7 @@ namespace LanRemote
                 var cfg = Proto.LoadConfig(cfgPath);
                 updater = new AgentUpdater(client, Proto.Str(cfg, "agent_package", null));
                 checkUpdates = Proto.Bool(cfg, "check_updates", true);
-                if (checkUpdates) ThreadPool.QueueUserWorkItem(_ => GitHubVersion.Cached(TimeSpan.FromHours(6)));
+                if (checkUpdates) GitHubVersion.Peek(TimeSpan.FromHours(6)); // starts a background check
             }
             catch (Exception ex) { Console.Error.WriteLine("[lan-remote] " + ex.Message); return 1; }
 
@@ -326,8 +326,9 @@ namespace LanRemote
             sb.Append("W pozostalych narzedziach jako 'computer' podaj nazwe albo IP.");
             if (checkUpdates)
             {
-                var gv = GitHubVersion.Cached(TimeSpan.FromHours(6));
-                if (gv.Newer) sb.Append("\nUWAGA: " + gv.Describe() + " - powiedz o tym uzytkownikowi.");
+                var gv = GitHubVersion.Peek(TimeSpan.FromHours(6));
+                if (gv != null && gv.Newer) sb.Append("\nUWAGA: " + gv.Describe() + " - powiedz o tym uzytkownikowi.");
+                else if (gv != null && gv.Error != null) sb.Append("\nInfo: nie udalo sie pobrac najnowszej dostepnej wersji z GitHub - dziala dalej wersja " + Proto.Version + ".");
             }
             return TextResult(sb.ToString(), false);
         }

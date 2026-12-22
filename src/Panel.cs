@@ -159,7 +159,9 @@ namespace LanRemote
             versionLink.Text = "v" + Proto.Version + " (sprawdzam GitHub...)";
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                var r = GitHubVersion.Check(8000);
+                GitHubVersion r;
+                try { r = GitHubVersion.Check(8000); }
+                catch (Exception ex) { r = new GitHubVersion { Error = ex.Message, Checked = DateTime.Now }; }
                 try
                 {
                     BeginInvoke(new Action(() =>
@@ -173,7 +175,7 @@ namespace LanRemote
                         }
                         else if (r.Error != null)
                         {
-                            versionLink.Text = "v" + Proto.Version + " (GitHub niedostępny)";
+                            versionLink.Text = "v" + Proto.Version + " – nie udało się pobrać najnowszej dostępnej wersji (kliknij, aby ponowić)";
                             versionLink.LinkColor = Color.Gray;
                         }
                         else

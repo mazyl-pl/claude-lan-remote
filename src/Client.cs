@@ -133,13 +133,23 @@ namespace LanRemote
         static GitHubVersion cached;
         static readonly object cacheLock = new object();
 
-        public static GitHubVersion Cached(TimeSpan maxAge)
+        static int refreshing;
+
+        // Never blocks and never throws: returns the last result (or null) and refreshes it in the background when stale.
+        public static GitHubVersion Peek(TimeSpan maxAge)
         {
-            lock (cacheLock)
+            GitHubVersion c;
+            lock (cacheLock) c = cached;
+            if ((c == null || DateTime.Now - c.Checked > maxAge) && System.Threading.Interlocked.Exchange(ref refreshing, 1) == 0)
             {
-                if (cached == null || DateTime.Now - cached.Checked > maxAge) cached = Check(6000);
-                return cached;
+                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try { var r = Check(6000); lock (cacheLock) cached = r; }
+                    catch { }
+                    finally { System.Threading.Interlocked.Exchange(ref refreshing, 0); }
+                });
             }
+            return c;
         }
 
         public static GitHubVersion Check(int timeoutMs)
@@ -162,7 +172,7 @@ namespace LanRemote
                 r.Latest = tag.TrimStart('v', 'V');
                 r.Newer = Compare(r.Latest, Proto.Version) > 0;
             }
-            catch (Exception ex) { r.Error = ex.Message; }
+            catch (Exception ex) { r.Error = ex.Message; r.Newer = false; }
             return r;
         }
 
@@ -202,7 +212,7 @@ namespace LanRemote
 
         public string Describe()
         {
-            if (Error != null) return "Nie udalo sie sprawdzic wersji na GitHub: " + Error;
+            if (Error != null) return "Nie udalo sie pobrac najnowszej dostepnej wersji z GitHub (" + Error + "). Uzywana wersja: " + Proto.Version + ".";
             return Newer ? "Na GitHub jest nowsza wersja " + Latest + " (masz " + Proto.Version + "): " + Url
                          : "Wersja " + Proto.Version + " jest aktualna (GitHub: " + Latest + ").";
         }
