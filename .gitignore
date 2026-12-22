@@ -1,0 +1,6 @@
+# build output - contains your private token (config.json, LanRemoteSetup.exe)
+dist/
+obj/
+*.old-*
+*.exe
+config.json

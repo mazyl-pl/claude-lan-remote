@@ -1,0 +1,381 @@
+// LanPanel - controller-side window: computers on the LAN running LanAgent, live screen preview,
+// and the activity log of what Claude Code does through the lan-remote MCP server.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace LanRemote
+{
+    public static class PanelProgram
+    {
+        [STAThread]
+        public static int Main()
+        {
+            Native2.MakeDpiAware();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            bool created;
+            using (var m = new Mutex(true, "Local\\LanRemotePanel", out created))
+            {
+                if (!created) return 0;
+                LanClient client;
+                try { client = LanClient.FromConfig(Path.Combine(Proto.ExeDir(), "config.json")); }
+                catch (Exception ex) { MessageBox.Show(ex.Message, "LanRemote Panel", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1; }
+                Application.Run(new PanelForm(client));
+            }
+            return 0;
+        }
+    }
+
+    static class Native2
+    {
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+        public static void MakeDpiAware() { try { SetProcessDPIAware(); } catch { } }
+    }
+
+    public class PanelForm : Form
+    {
+        readonly LanClient client;
+        readonly AgentUpdater updater;
+        readonly CheckBox autoUpdate;
+        readonly LinkLabel versionLink;
+        GitHubVersion gh;
+        bool checkUpdates = true;
+        readonly Dictionary<string, Computer> computers = new Dictionary<string, Computer>(StringComparer.OrdinalIgnoreCase);
+        readonly ListView list;
+        readonly PictureBox preview;
+        readonly Label previewInfo;
+        readonly Label statusLabel;
+        readonly TextBox activity;
+        readonly CheckBox autoPreview;
+        readonly System.Windows.Forms.Timer discoverTimer, previewTimer, logTimer;
+        readonly string activityPath = ActivityLog.Path;
+        long logPos = -1;
+        int discovering, previewing;
+
+        public PanelForm(LanClient client)
+        {
+            this.client = client;
+            string cfgPath = Path.Combine(Proto.ExeDir(), "config.json");
+            var cfg = Proto.LoadConfig(cfgPath);
+            updater = new AgentUpdater(client, Proto.Str(cfg, "agent_package", null));
+            checkUpdates = Proto.Bool(cfg, "check_updates", true);
+            Text = "LanRemote Panel " + Proto.Version;
+            Icon = Ui.MakeIcon(Ui.Blue, false, 32);
+            Size = new Size(1300, 820);
+            MinimumSize = new Size(900, 560);
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = Ui.Body;
+
+            // ---- toolbar
+            var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(6, 4, 6, 0), WrapContents = false };
+            bar.Controls.Add(Ui.Btn("Odśwież listę", (s, e) => DiscoverAsync()));
+            bar.Controls.Add(Ui.Btn("Podgląd ekranu", (s, e) => PreviewAsync()));
+            bar.Controls.Add(Ui.Btn("Info o komputerze", (s, e) => InfoAsync()));
+            autoPreview = new CheckBox { Text = "Podgląd na żywo (co 2 s)", AutoSize = true, Margin = new Padding(12, 8, 3, 3) };
+            bar.Controls.Add(autoPreview);
+            bar.Controls.Add(Ui.Btn("Aktualizuj agenta", (s, e) => UpdateSelectedAsync()));
+            autoUpdate = new CheckBox { Text = "Auto-aktualizacja agentów", AutoSize = true, Checked = true, Margin = new Padding(8, 8, 3, 3) };
+            bar.Controls.Add(autoUpdate);
+            bar.Controls.Add(Ui.Btn("Folder logów", (s, e) =>
+            {
+                try { System.Diagnostics.Process.Start("explorer.exe", Path.GetDirectoryName(activityPath)); } catch { }
+            }));
+            statusLabel = new Label { AutoSize = true, Margin = new Padding(16, 9, 3, 3), ForeColor = Color.DimGray };
+            versionLink = new LinkLabel { AutoSize = true, Margin = new Padding(16, 9, 3, 3), Text = "v" + Proto.Version };
+            versionLink.LinkClicked += (s, e) =>
+            {
+                if (gh != null && gh.Newer) { try { System.Diagnostics.Process.Start(gh.Url); } catch { } }
+                else CheckGitHubAsync(true);
+            };
+            bar.Controls.Add(versionLink);
+            bar.Controls.Add(statusLabel);
+
+            // ---- left: computers
+            list = Ui.DetailsList("Komputer", 140, "IP", 105, "Użytkownik", 100, "Status", 95, "Wersja agenta", 150, "Widziany", 80);
+            list.SelectedIndexChanged += (s, e) => { preview.Image = null; previewInfo.Text = SelectedText(); if (Selected() != null) PreviewAsync(); };
+            var left = new Panel { Dock = DockStyle.Fill };
+            left.Controls.Add(list);
+            left.Controls.Add(Ui.Header("Komputery w sieci z LanAgent"));
+
+            // ---- right: preview
+            preview = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.FromArgb(30, 32, 38) };
+            previewInfo = new Label { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(4), Text = "Wybierz komputer z listy." };
+            var right = new Panel { Dock = DockStyle.Fill };
+            right.Controls.Add(preview);
+            right.Controls.Add(previewInfo);
+            right.Controls.Add(Ui.Header("Podgląd ekranu"));
+
+            var topSplit = new SplitContainer { Dock = DockStyle.Fill, SplitterWidth = 6 };
+            topSplit.Panel1.Controls.Add(left);
+            topSplit.Panel2.Controls.Add(right);
+
+            // ---- bottom: Claude activity
+            activity = Ui.LogBox();
+            var bottom = new Panel { Dock = DockStyle.Fill };
+            bottom.Controls.Add(activity);
+            bottom.Controls.Add(Ui.Header("Działania Claude Code (MCP lan-remote)"));
+
+            var mainSplit = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterWidth = 6 };
+            mainSplit.Panel1.Controls.Add(topSplit);
+            mainSplit.Panel2.Controls.Add(bottom);
+            Controls.Add(mainSplit);
+            Controls.Add(bar);
+
+            Shown += (s, e) =>
+            {
+                mainSplit.SplitterDistance = (int)(mainSplit.Height * 0.62);
+                topSplit.SplitterDistance = 650;
+                DiscoverAsync();
+            };
+
+            discoverTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+            discoverTimer.Tick += (s, e) => DiscoverAsync();
+            discoverTimer.Start();
+            previewTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+            previewTimer.Tick += (s, e) => { if (autoPreview.Checked && Visible && WindowState != FormWindowState.Minimized) PreviewAsync(); };
+            previewTimer.Start();
+            logTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            logTimer.Tick += (s, e) => TailLog();
+            logTimer.Start();
+            TailLog();
+
+            if (checkUpdates)
+            {
+                var ghTimer = new System.Windows.Forms.Timer { Interval = 6 * 3600 * 1000 };
+                ghTimer.Tick += (s, e) => CheckGitHubAsync(false);
+                ghTimer.Start();
+                Shown += (s, e) => CheckGitHubAsync(false);
+            }
+        }
+
+        void CheckGitHubAsync(bool userAsked)
+        {
+            versionLink.Text = "v" + Proto.Version + " (sprawdzam GitHub...)";
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                var r = GitHubVersion.Check(8000);
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        gh = r;
+                        if (r.Newer)
+                        {
+                            versionLink.Text = "⬆ Nowa wersja " + r.Latest + " na GitHub (masz " + Proto.Version + ")";
+                            versionLink.LinkColor = Ui.Orange;
+                            ActivityLog.Write("[panel] " + r.Describe());
+                        }
+                        else if (r.Error != null)
+                        {
+                            versionLink.Text = "v" + Proto.Version + " (GitHub niedostępny)";
+                            versionLink.LinkColor = Color.Gray;
+                        }
+                        else
+                        {
+                            versionLink.Text = "v" + Proto.Version + " ✔ aktualna";
+                            versionLink.LinkColor = Ui.Green;
+                        }
+                        if (userAsked) MessageBox.Show(this, r.Describe(), "Wersja", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        Computer Selected()
+        {
+            if (list.SelectedItems.Count == 0) return null;
+            Computer c;
+            return computers.TryGetValue((string)list.SelectedItems[0].Tag, out c) ? c : null;
+        }
+
+        string SelectedText()
+        {
+            var c = Selected();
+            return c == null ? "Wybierz komputer z listy." : c.Name + "  (" + c.Ip + ", " + c.User + ")";
+        }
+
+        // ------------------------------------------------------------------ discovery
+        void DiscoverAsync()
+        {
+            if (Interlocked.Exchange(ref discovering, 1) == 1) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                List<Computer> found = null;
+                string err = null;
+                bool auto = false;
+                try { Invoke(new Action(() => auto = autoUpdate.Checked)); } catch { }
+                try
+                {
+                    found = client.Discover(1200);
+                    if (auto)
+                    {
+                        bool updated = false;
+                        foreach (var c in found)
+                            if (c.Paused == false && updater.IsOutdated(c) && updater.Update(c, false) != null) updated = true;
+                        if (updated) { Thread.Sleep(3500); found = client.Discover(1200); }
+                    }
+                }
+                catch (Exception ex) { err = ex.Message; }
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        Interlocked.Exchange(ref discovering, 0);
+                        if (found != null) foreach (var c in found) computers[c.Host] = c;
+                        RefreshList();
+                        statusLabel.Text = err != null ? "Błąd wykrywania: " + err
+                            : "Online: " + computers.Values.Count(IsOnline) + "   (ostatnie skanowanie " + DateTime.Now.ToString("HH:mm:ss") + ")";
+                    }));
+                }
+                catch { Interlocked.Exchange(ref discovering, 0); }
+            });
+        }
+
+        static bool IsOnline(Computer c) { return (DateTime.Now - c.Seen).TotalSeconds < 15; }
+
+        void RefreshList()
+        {
+            var sorted = computers.Values.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            string selected = list.SelectedItems.Count > 0 ? (string)list.SelectedItems[0].Tag : null;
+            list.BeginUpdate();
+            while (list.Items.Count > sorted.Count) list.Items.RemoveAt(list.Items.Count - 1);
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                var c = sorted[i];
+                bool online = IsOnline(c);
+                string status = !online ? "offline" : !c.Trusted ? "ZŁY TOKEN" : c.Paused ? "wstrzymany" : "online";
+                string lb = updater.LocalBuild;
+                string ver = string.IsNullOrEmpty(c.Build) ? c.Version + " (stara)" :
+                             lb == null ? c.Build : c.Build == lb ? c.Build + " ✔" : c.Build + " → " + lb;
+                string[] cells = { c.Name, c.Ip, c.User, status, ver, Ui.Ago(c.Seen) };
+                ListViewItem item;
+                if (i < list.Items.Count) item = list.Items[i];
+                else { item = new ListViewItem(new string[cells.Length]); list.Items.Add(item); }
+                item.Tag = c.Host;
+                for (int k = 0; k < cells.Length; k++) if (item.SubItems[k].Text != cells[k]) item.SubItems[k].Text = cells[k];
+                item.ForeColor = !online ? Color.Gray : !c.Trusted ? Ui.Red : c.Paused ? Ui.Orange : Ui.Green;
+                bool sel = c.Host == selected;
+                if (item.Selected != sel) item.Selected = sel;
+            }
+            if (list.SelectedItems.Count == 0 && list.Items.Count > 0) list.Items[0].Selected = true;
+            list.EndUpdate();
+        }
+
+        void UpdateSelectedAsync()
+        {
+            var c = Selected();
+            if (c == null) return;
+            statusLabel.Text = "Aktualizuję " + c.Name + "...";
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string msg;
+                try { msg = updater.Update(c, true); }
+                catch (Exception ex) { msg = ex.Message; }
+                try { BeginInvoke(new Action(() => { statusLabel.Text = msg; })); } catch { }
+                Thread.Sleep(3500);
+                try { BeginInvoke(new Action(DiscoverAsync)); } catch { }
+            });
+        }
+
+        // ------------------------------------------------------------------ preview / info
+        void PreviewAsync()
+        {
+            var c = Selected();
+            if (c == null || !c.Trusted) return;
+            if (Interlocked.Exchange(ref previewing, 1) == 1) return;
+            string ip = c.Ip, name = c.Name;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Image img = null;
+                string text;
+                try
+                {
+                    var req = new Dictionary<string, object>();
+                    req["cmd"] = "screenshot"; req["max_width"] = 1400; req["quality"] = 70; req["no_track"] = true;
+                    var r = client.Request(ip, req, 30);
+                    img = Image.FromStream(new MemoryStream(Convert.FromBase64String(Proto.Str(r, "data", ""))));
+                    text = name + "  (" + ip + ")   ekran " + Proto.Str(r, "screen_width", "") + "x" + Proto.Str(r, "screen_height", "") +
+                           "   " + DateTime.Now.ToString("HH:mm:ss") + (Proto.Bool(r, "locked", false) ? "   [ZABLOKOWANY]" : "");
+                }
+                catch (Exception ex) { text = name + ": " + ex.Message; }
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        Interlocked.Exchange(ref previewing, 0);
+                        var sel = Selected();
+                        if (sel == null || sel.Ip != ip) { if (img != null) img.Dispose(); return; }
+                        if (img != null) { var old = preview.Image; preview.Image = img; if (old != null) old.Dispose(); }
+                        previewInfo.Text = text;
+                    }));
+                }
+                catch { Interlocked.Exchange(ref previewing, 0); }
+            });
+        }
+
+        void InfoAsync()
+        {
+            var c = Selected();
+            if (c == null) return;
+            string ip = c.Ip;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string text;
+                try
+                {
+                    var req = new Dictionary<string, object>();
+                    req["cmd"] = "info";
+                    var r = client.Request(ip, req, 15);
+                    var sb = new StringBuilder();
+                    sb.AppendLine("Nazwa: " + Proto.Str(r, "name", ""));
+                    sb.AppendLine("Host: " + Proto.Str(r, "host", "") + "   IP: " + ip);
+                    sb.AppendLine("Użytkownik: " + Proto.Str(r, "user", "") + (Proto.Bool(r, "elevated", false) ? " (administrator)" : ""));
+                    sb.AppendLine("System: " + Proto.Str(r, "os", ""));
+                    sb.AppendLine("Czas pracy: " + (Proto.Int(r, "uptime_min", 0) / 60) + " h " + (Proto.Int(r, "uptime_min", 0) % 60) + " min");
+                    sb.AppendLine("Zablokowany: " + (Proto.Bool(r, "locked", false) ? "tak" : "nie"));
+                    sb.AppendLine("Agent: " + Proto.Str(r, "version", ""));
+                    var screens = r["screens"] as System.Collections.IEnumerable;
+                    if (screens != null)
+                        foreach (Dictionary<string, object> s in screens)
+                            sb.AppendLine("Monitor " + Proto.Str(s, "index", "") + ": " + Proto.Str(s, "width", "") + "x" + Proto.Str(s, "height", "") +
+                                          " @ " + Proto.Str(s, "x", "") + "," + Proto.Str(s, "y", "") + (Proto.Bool(s, "primary", false) ? " (główny)" : ""));
+                    text = sb.ToString();
+                }
+                catch (Exception ex) { text = "Błąd: " + ex.Message; }
+                BeginInvoke(new Action(() => MessageBox.Show(this, text, "Info o komputerze", MessageBoxButtons.OK, MessageBoxIcon.Information)));
+            });
+        }
+
+        // ------------------------------------------------------------------ activity log tail
+        void TailLog()
+        {
+            try
+            {
+                if (!File.Exists(activityPath))
+                {
+                    if (logPos == -1) { Ui.AppendLog(activity, "(brak działań - log pojawi się, gdy Claude Code użyje narzędzi lan-remote)\n"); logPos = 0; }
+                    return;
+                }
+                using (var fs = new FileStream(activityPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (logPos < 0) logPos = Math.Max(0, fs.Length - 64 * 1024);
+                    if (fs.Length < logPos) logPos = 0; // rotated
+                    if (fs.Length == logPos) return;
+                    fs.Seek(logPos, SeekOrigin.Begin);
+                    var buf = new byte[fs.Length - logPos];
+                    int read = fs.Read(buf, 0, buf.Length);
+                    logPos += read;
+                    Ui.AppendLog(activity, Proto.Utf8.GetString(buf, 0, read));
+                }
+            }
+            catch { }
+        }
+    }
+}
