@@ -18,7 +18,7 @@ using System.Windows.Forms;
 
 namespace LanRemote
 {
-    public static class Agent
+    public static partial class Agent
     {
         static string token;
         public static string displayName;
@@ -216,6 +216,7 @@ namespace LanRemote
                             reply["version"] = Proto.Version;
                             reply["paused"] = Paused;
                             reply["build"] = Build;
+                            reply["macs"] = Macs;
                             reply["proof"] = Proto.Hmac(token, "disc|" + nonce + "|" + Environment.MachineName);
                             var bytes = Proto.Utf8.GetBytes(Proto.Json().Serialize(reply));
                             udp.Send(bytes, bytes.Length, ep);
@@ -254,6 +255,7 @@ namespace LanRemote
                     hello["nonce"] = nonce;
                     hello["name"] = displayName;
                     hello["version"] = Proto.Version;
+                    hello["enc"] = 1;
                     writer.WriteLine(json.Serialize(hello));
 
                     var authMsg = json.DeserializeObject(reader.ReadLine() ?? "") as Dictionary<string, object>;
@@ -264,7 +266,13 @@ namespace LanRemote
                         writer.WriteLine(json.Serialize(Err("auth failed")));
                         return;
                     }
-                    writer.WriteLine(json.Serialize(Ok()));
+                    string cnonce = Proto.Str(authMsg, "cnonce", null);
+                    bool enc = cnonce != null && cnonce.Length >= 16 && Proto.Int(authMsg, "enc", 0) == 1;
+                    var okMsg = Ok();
+                    okMsg["enc"] = enc ? 1 : 0;
+                    if (enc) okMsg["proof"] = Proto.Hmac(token, "agent|" + nonce + "|" + cnonce); // agent proves it knows the token too
+                    writer.WriteLine(json.Serialize(okMsg));
+                    var channel = enc ? new SecureChannel(token, nonce, cnonce, true) : null;
                     stream.ReadTimeout = 600000;
                     TouchController(peer, null, true);
 
@@ -272,6 +280,7 @@ namespace LanRemote
                     {
                         string line = reader.ReadLine();
                         if (line == null) break;
+                        if (channel != null) line = channel.Open(line); // throws on tampering -> session closed
                         Dictionary<string, object> resp;
                         try
                         {
@@ -293,7 +302,8 @@ namespace LanRemote
                             }
                         }
                         catch (Exception ex) { resp = Err(ex.Message); }
-                        writer.WriteLine(json.Serialize(resp));
+                        string outLine = json.Serialize(resp);
+                        writer.WriteLine(channel != null ? channel.Seal(outLine) : outLine);
                     }
                 }
             }
@@ -335,7 +345,7 @@ namespace LanRemote
                 case "read_file": return ReadFile(r);
                 case "write_file": return WriteFile(r);
                 case "update": return SelfUpdate(r);
-                default: return Err("nieznane polecenie: " + cmd);
+                default: return DispatchExtra(cmd, r);
             }
         }
 
@@ -467,6 +477,18 @@ namespace LanRemote
             else if (monitor == -1) bounds = SystemInformation.VirtualScreen;
             else bounds = Screen.PrimaryScreen.Bounds;
 
+            // zoom: capture only a region (given in the previous screenshot's pixels, or screen pixels with space=screen)
+            bool region = Proto.Dbl(r, "region_w", 0) > 0 && Proto.Dbl(r, "region_h", 0) > 0;
+            if (region)
+            {
+                var p1 = Map(r, "region_x", "region_y");
+                double s;
+                lock (inputLock) s = Proto.Str(r, "space", "image") == "screen" ? 1.0 : lastScale;
+                var want = new Rectangle(p1.X, p1.Y, (int)Math.Round(Proto.Dbl(r, "region_w", 0) / s), (int)Math.Round(Proto.Dbl(r, "region_h", 0) / s));
+                bounds = Rectangle.Intersect(want, SystemInformation.VirtualScreen);
+                if (bounds.Width < 4 || bounds.Height < 4) return Err("Wybrany fragment jest poza ekranem.");
+            }
+
             using (var full = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
             {
                 using (var g = Graphics.FromImage(full))
@@ -475,9 +497,10 @@ namespace LanRemote
                     Native.DrawCursor(g, bounds.X, bounds.Y);
                 }
                 double scale = bounds.Width > maxW ? (double)maxW / bounds.Width : 1.0;
+                if (region) scale = Math.Min((double)maxW / bounds.Width, Math.Max(1.0, Proto.Dbl(r, "zoom", 2.0))); // small regions are enlarged
                 int w = (int)Math.Round(bounds.Width * scale), h = (int)Math.Round(bounds.Height * scale);
                 Bitmap outBmp = full;
-                if (scale < 1.0)
+                if (Math.Abs(scale - 1.0) > 0.001)
                 {
                     outBmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
                     using (var g2 = Graphics.FromImage(outBmp))

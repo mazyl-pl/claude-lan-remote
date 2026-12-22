@@ -33,6 +33,11 @@ namespace LanRemote
                 return Convert.ToBase64String(h.ComputeHash(Utf8.GetBytes(msg)));
         }
 
+        public static byte[] HmacRaw(byte[] key, string msg)
+        {
+            using (var h = new HMACSHA256(key)) return h.ComputeHash(Utf8.GetBytes(msg));
+        }
+
         public static bool SafeEquals(string a, string b)
         {
             if (a == null || b == null || a.Length != b.Length) return false;
@@ -108,6 +113,79 @@ namespace LanRemote
         {
             object v;
             return d != null && d.TryGetValue(k, out v) && v != null;
+        }
+    }
+
+    // Encrypt-then-MAC channel for one TCP session: AES-256-CBC + HMAC-SHA256 over (direction | sequence | iv | ciphertext).
+    // Keys are derived from the shared token and both nonces, so every session has fresh keys and replayed,
+    // reordered or reflected messages are rejected.
+    public class SecureChannel
+    {
+        readonly byte[] encKey, macKey;
+        readonly byte sendDir, recvDir;
+        long sendSeq, recvSeq;
+
+        public SecureChannel(string token, string nonce, string cnonce, bool isAgent)
+        {
+            var k = Proto.Utf8.GetBytes(token);
+            encKey = Proto.HmacRaw(k, "enc|" + nonce + "|" + cnonce);
+            macKey = Proto.HmacRaw(k, "mac|" + nonce + "|" + cnonce);
+            sendDir = isAgent ? (byte)'A' : (byte)'C';
+            recvDir = isAgent ? (byte)'C' : (byte)'A';
+        }
+
+        byte[] Tag(byte dir, long seq, byte[] iv, byte[] ct)
+        {
+            using (var h = new HMACSHA256(macKey))
+            {
+                var buf = new byte[1 + 8 + iv.Length + ct.Length];
+                buf[0] = dir;
+                Buffer.BlockCopy(BitConverter.GetBytes(seq), 0, buf, 1, 8);
+                Buffer.BlockCopy(iv, 0, buf, 9, iv.Length);
+                Buffer.BlockCopy(ct, 0, buf, 9 + iv.Length, ct.Length);
+                return h.ComputeHash(buf);
+            }
+        }
+
+        public string Seal(string plain)
+        {
+            var iv = new byte[16];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(iv);
+            byte[] ct;
+            using (var aes = Aes.Create())
+            {
+                aes.Key = encKey; aes.IV = iv; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7;
+                var pt = Proto.Utf8.GetBytes(plain);
+                using (var e = aes.CreateEncryptor()) ct = e.TransformFinalBlock(pt, 0, pt.Length);
+            }
+            var tag = Tag(sendDir, sendSeq++, iv, ct);
+            var all = new byte[16 + ct.Length + 32];
+            Buffer.BlockCopy(iv, 0, all, 0, 16);
+            Buffer.BlockCopy(ct, 0, all, 16, ct.Length);
+            Buffer.BlockCopy(tag, 0, all, 16 + ct.Length, 32);
+            return Convert.ToBase64String(all);
+        }
+
+        public string Open(string line)
+        {
+            var all = Convert.FromBase64String(line);
+            if (all.Length < 16 + 16 + 32) throw new CryptographicException("wiadomosc za krotka");
+            var iv = new byte[16];
+            var ct = new byte[all.Length - 48];
+            var tag = new byte[32];
+            Buffer.BlockCopy(all, 0, iv, 0, 16);
+            Buffer.BlockCopy(all, 16, ct, 0, ct.Length);
+            Buffer.BlockCopy(all, 16 + ct.Length, tag, 0, 32);
+            var expected = Tag(recvDir, recvSeq, iv, ct);
+            int diff = 0;
+            for (int i = 0; i < 32; i++) diff |= tag[i] ^ expected[i];
+            if (diff != 0) throw new CryptographicException("niepoprawny podpis wiadomosci");
+            recvSeq++;
+            using (var aes = Aes.Create())
+            {
+                aes.Key = encKey; aes.IV = iv; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7;
+                using (var d = aes.CreateDecryptor()) return Proto.Utf8.GetString(d.TransformFinalBlock(ct, 0, ct.Length));
+            }
         }
     }
 }

@@ -13,6 +13,7 @@ namespace LanRemote
     public class Computer
     {
         public string Name, Host, User, Version, Ip, Build;
+        public List<string> Macs = new List<string>();
         public int Port;
         public bool Trusted, Paused;
         public DateTime Seen;
@@ -218,10 +219,82 @@ namespace LanRemote
         }
     }
 
+    // Remembers computers seen on the LAN (%LOCALAPPDATA%\LanRemote\computers.json) so offline PCs stay listed and can be woken.
+    public static class KnownComputers
+    {
+        static readonly string FilePath = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LanRemote", "computers.json");
+        static readonly object fileLock = new object();
+
+        public static List<Computer> All()
+        {
+            lock (fileLock)
+            {
+                var list = new List<Computer>();
+                try
+                {
+                    if (!File.Exists(FilePath)) return list;
+                    var arr = Proto.Json().DeserializeObject(File.ReadAllText(FilePath, Proto.Utf8)) as System.Collections.IEnumerable;
+                    if (arr == null) return list;
+                    foreach (Dictionary<string, object> d in arr)
+                    {
+                        var c = new Computer
+                        {
+                            Name = Proto.Str(d, "name", "?"), Host = Proto.Str(d, "host", "?"), User = Proto.Str(d, "user", ""),
+                            Ip = Proto.Str(d, "ip", ""), Version = Proto.Str(d, "version", ""), Build = Proto.Str(d, "build", ""),
+                            Trusted = true, Seen = DateTime.Parse(Proto.Str(d, "seen", "2000-01-01"), System.Globalization.CultureInfo.InvariantCulture)
+                        };
+                        var macs = d.ContainsKey("macs") ? d["macs"] as System.Collections.IEnumerable : null;
+                        if (macs != null) foreach (var m in macs) c.Macs.Add(m.ToString());
+                        list.Add(c);
+                    }
+                }
+                catch { }
+                return list;
+            }
+        }
+
+        public static void Remember(IEnumerable<Computer> seen)
+        {
+            var fresh = seen.Where(c => c.Trusted).ToList();
+            if (fresh.Count == 0) return;
+            lock (fileLock)
+            {
+                try
+                {
+                    var all = All().ToDictionary(c => c.Host, StringComparer.OrdinalIgnoreCase);
+                    foreach (var c in fresh)
+                    {
+                        Computer old;
+                        if (c.Macs.Count == 0 && all.TryGetValue(c.Host, out old)) c.Macs = old.Macs; // older agents do not report MACs
+                        all[c.Host] = c;
+                    }
+                    var arr = all.Values.Select(c => new Dictionary<string, object>
+                    {
+                        { "name", c.Name }, { "host", c.Host }, { "user", c.User }, { "ip", c.Ip }, { "version", c.Version },
+                        { "build", c.Build }, { "macs", c.Macs }, { "seen", c.Seen.ToString("s", System.Globalization.CultureInfo.InvariantCulture) }
+                    }).ToList();
+                    Directory.CreateDirectory(System.IO.Path.GetDirectoryName(FilePath));
+                    string tmp = FilePath + "." + System.Diagnostics.Process.GetCurrentProcess().Id + ".tmp";
+                    File.WriteAllText(tmp, Proto.Json().Serialize(arr), Proto.Utf8);
+                    if (File.Exists(FilePath)) File.Replace(tmp, FilePath, null); else File.Move(tmp, FilePath);
+                }
+                catch { }
+            }
+        }
+
+        public static Computer Find(string nameOrHostOrIp)
+        {
+            return All().FirstOrDefault(c => string.Equals(c.Name, nameOrHostOrIp, StringComparison.OrdinalIgnoreCase) ||
+                                             string.Equals(c.Host, nameOrHostOrIp, StringComparison.OrdinalIgnoreCase) || c.Ip == nameOrHostOrIp);
+        }
+    }
+
     public class LanClient
     {
         readonly string token;
         readonly List<string> staticHosts;
+        [ThreadStatic] public static bool LastEncrypted;
 
         public LanClient(string token, IEnumerable<string> hosts)
         {
@@ -277,6 +350,8 @@ namespace LanRemote
                             Ip = ep.Address.ToString(),
                             Seen = DateTime.Now
                         };
+                        var macs = d.ContainsKey("macs") ? d["macs"] as System.Collections.IEnumerable : null;
+                        if (macs != null) foreach (var m in macs) if (m != null) c.Macs.Add(m.ToString());
                         c.Trusted = Proto.SafeEquals(Proto.Str(d, "proof", ""), Proto.Hmac(token, "disc|" + nonce + "|" + c.Host));
                         // the same PC may answer on several interfaces - prefer a non-loopback address
                         Computer prev;
@@ -290,7 +365,36 @@ namespace LanRemote
                     }
                 }
             }
-            return result.Values.ToList();
+            var list = result.Values.ToList();
+            KnownComputers.Remember(list);
+            return list;
+        }
+
+        // Wake-on-LAN magic packet (6 x FF + 16 x MAC) to every broadcast address, ports 7 and 9
+        public int Wake(IEnumerable<string> macs)
+        {
+            int sent = 0;
+            using (var udp = new UdpClient())
+            {
+                udp.EnableBroadcast = true;
+                foreach (var mac in macs)
+                {
+                    var hex = new string(mac.Where(Uri.IsHexDigit).ToArray());
+                    if (hex.Length != 12) continue;
+                    var m = new byte[6];
+                    for (int i = 0; i < 6; i++) m[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+                    var packet = new byte[102];
+                    for (int i = 0; i < 6; i++) packet[i] = 0xFF;
+                    for (int i = 1; i <= 16; i++) Buffer.BlockCopy(m, 0, packet, i * 6, 6);
+                    foreach (var target in BroadcastTargets())
+                    {
+                        if (IPAddress.IsLoopback(target)) continue;
+                        foreach (int port in new[] { 9, 7 })
+                            try { udp.Send(packet, packet.Length, new IPEndPoint(target, port)); sent++; } catch { }
+                    }
+                }
+            }
+            return sent;
         }
 
         IEnumerable<IPAddress> BroadcastTargets()
@@ -345,16 +449,30 @@ namespace LanRemote
                     var hello = json.DeserializeObject(reader.ReadLine() ?? "") as Dictionary<string, object>;
                     string nonce = Proto.Str(hello, "nonce", null);
                     if (nonce == null) throw new Exception("Niepoprawna odpowiedz agenta.");
+                    bool agentEnc = Proto.Int(hello, "enc", 0) == 1;  // agents older than 1.1 have no encryption
+                    string cnonce = Proto.RandomToken(24);
                     var auth = new Dictionary<string, object>();
                     auth["auth"] = Proto.Hmac(token, "auth|" + nonce);
+                    auth["cnonce"] = cnonce;
+                    auth["enc"] = agentEnc ? 1 : 0;
                     writer.WriteLine(json.Serialize(auth));
                     var authResp = json.DeserializeObject(reader.ReadLine() ?? "") as Dictionary<string, object>;
                     if (!Proto.Bool(authResp, "ok", false))
                         throw new Exception("Agent odrzucil uwierzytelnienie - inny token w config.json.");
+                    SecureChannel channel = null;
+                    if (agentEnc)
+                    {
+                        if (!Proto.SafeEquals(Proto.Str(authResp, "proof", ""), Proto.Hmac(token, "agent|" + nonce + "|" + cnonce)))
+                            throw new Exception("Agent nie potwierdzil tokenu - mozliwe podszywanie sie.");
+                        channel = new SecureChannel(token, nonce, cnonce, false);
+                    }
+                    LastEncrypted = channel != null;
 
-                    writer.WriteLine(json.Serialize(req));
+                    string reqLine = json.Serialize(req);
+                    writer.WriteLine(channel != null ? channel.Seal(reqLine) : reqLine);
                     string line = reader.ReadLine();
                     if (line == null) throw new Exception("Agent zamknal polaczenie.");
+                    if (channel != null) line = channel.Open(line);
                     var resp = json.DeserializeObject(line) as Dictionary<string, object>;
                     if (resp == null) throw new Exception("Niepoprawna odpowiedz agenta.");
                     if (!Proto.Bool(resp, "ok", false)) throw new Exception(Proto.Str(resp, "error", "nieznany blad"));

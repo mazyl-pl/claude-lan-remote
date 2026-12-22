@@ -56,7 +56,16 @@ namespace LanRemote
         readonly System.Windows.Forms.Timer discoverTimer, previewTimer, logTimer;
         readonly string activityPath = ActivityLog.Path;
         long logPos = -1;
-        int discovering, previewing;
+        int discovering, previewing, sysBusy;
+        // remote control from the preview
+        readonly CheckBox controlBox;
+        readonly TextBox typeBox, keysBox, cmdBox;
+        readonly Label sysLabel;
+        readonly System.Windows.Forms.Timer clickTimer, sysTimer;
+        double shotX, shotY, shotW, shotH, imgW, imgH;
+        string shotIp;
+        Point pendingClick;
+        MouseButtons pendingButton;
 
         public PanelForm(LanClient client)
         {
@@ -73,7 +82,7 @@ namespace LanRemote
             Font = Ui.Body;
 
             // ---- toolbar
-            var bar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(6, 4, 6, 0), WrapContents = false };
+            var bar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(6, 4, 6, 2), WrapContents = true };
             bar.Controls.Add(Ui.Btn("Odśwież listę", (s, e) => DiscoverAsync()));
             bar.Controls.Add(Ui.Btn("Podgląd ekranu", (s, e) => PreviewAsync()));
             bar.Controls.Add(Ui.Btn("Info o komputerze", (s, e) => InfoAsync()));
@@ -98,17 +107,40 @@ namespace LanRemote
 
             // ---- left: computers
             list = Ui.DetailsList("Komputer", 140, "IP", 105, "Użytkownik", 100, "Status", 95, "Wersja agenta", 150, "Widziany", 80);
-            list.SelectedIndexChanged += (s, e) => { preview.Image = null; previewInfo.Text = SelectedText(); if (Selected() != null) PreviewAsync(); };
+            list.SelectedIndexChanged += (s, e) => { preview.Image = null; previewInfo.Text = SelectedText(); sysLabel.Text = ""; if (Selected() != null) { PreviewAsync(); SysAsync(); } };
             var left = new Panel { Dock = DockStyle.Fill };
             left.Controls.Add(list);
             left.Controls.Add(Ui.Header("Komputery w sieci z LanAgent"));
 
             // ---- right: preview
             preview = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.FromArgb(30, 32, 38) };
-            previewInfo = new Label { Dock = DockStyle.Bottom, Height = 40, Padding = new Padding(4), Text = "Wybierz komputer z listy." };
+            previewInfo = new Label { Dock = DockStyle.Bottom, Height = 22, Padding = new Padding(4, 4, 4, 0), Text = "Wybierz komputer z listy." };
+            sysLabel = new Label { Dock = DockStyle.Bottom, Height = 22, Padding = new Padding(4, 2, 4, 0), ForeColor = Color.DimGray };
+
+            // ---- remote control bar
+            var ctl = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, WrapContents = true, Padding = new Padding(2) };
+            controlBox = new CheckBox { Text = "Sterowanie myszą (klik w podgląd)", AutoSize = true, Margin = new Padding(4, 7, 8, 3) };
+            ctl.Controls.Add(controlBox);
+            typeBox = new TextBox { Width = 170 };
+            ctl.Controls.Add(typeBox);
+            ctl.Controls.Add(Ui.Btn("Wpisz tekst", (s, e) => SendType()));
+            keysBox = new TextBox { Width = 90, Text = "enter" };
+            ctl.Controls.Add(keysBox);
+            ctl.Controls.Add(Ui.Btn("Naciśnij", (s, e) => SendKeys()));
+            cmdBox = new TextBox { Width = 200 };
+            ctl.Controls.Add(cmdBox);
+            ctl.Controls.Add(Ui.Btn("Uruchom komendę", (s, e) => RunQuickCommand()));
+            ctl.Controls.Add(Ui.Btn("Zablokuj", (s, e) => PowerSelected("lock")));
+            ctl.Controls.Add(Ui.Btn("Obudź (WoL)", (s, e) => WakeSelected()));
+            typeBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { SendType(); e.SuppressKeyPress = true; } };
+            keysBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { SendKeys(); e.SuppressKeyPress = true; } };
+            cmdBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { RunQuickCommand(); e.SuppressKeyPress = true; } };
+
             var right = new Panel { Dock = DockStyle.Fill };
             right.Controls.Add(preview);
+            right.Controls.Add(sysLabel);
             right.Controls.Add(previewInfo);
+            right.Controls.Add(ctl);
             right.Controls.Add(Ui.Header("Podgląd ekranu"));
 
             var topSplit = new SplitContainer { Dock = DockStyle.Fill, SplitterWidth = 6 };
@@ -126,6 +158,42 @@ namespace LanRemote
             mainSplit.Panel2.Controls.Add(bottom);
             Controls.Add(mainSplit);
             Controls.Add(bar);
+
+            // remembered PCs (also offline ones) so they can be woken up
+            foreach (var k in KnownComputers.All()) computers[k.Host] = k;
+
+            clickTimer = new System.Windows.Forms.Timer { Interval = SystemInformation.DoubleClickTime };
+            clickTimer.Tick += (s, e) => { clickTimer.Stop(); SendClick(pendingClick, pendingButton, 1); };
+            preview.MouseClick += (s, e) =>
+            {
+                if (!controlBox.Checked) return;
+                pendingClick = e.Location; pendingButton = e.Button;
+                if (e.Button == MouseButtons.Left) clickTimer.Start(); else SendClick(e.Location, e.Button, 1);
+            };
+            preview.MouseDoubleClick += (s, e) =>
+            {
+                if (!controlBox.Checked || e.Button != MouseButtons.Left) return;
+                clickTimer.Stop();
+                SendClick(e.Location, e.Button, 2);
+            };
+            preview.MouseWheel += (s, e) =>
+            {
+                if (!controlBox.Checked) return;
+                var p = ToRemote(e.Location);
+                if (p == null) return;
+                var req = new Dictionary<string, object>();
+                req["cmd"] = "scroll"; req["x"] = p.Value.X; req["y"] = p.Value.Y; req["space"] = "screen"; req["amount"] = e.Delta / 120 * 3;
+                Act("scroll " + req["amount"], req, true);
+            };
+            preview.MouseEnter += (s, e) => { if (controlBox.Checked) preview.Focus(); };
+            controlBox.CheckedChanged += (s, e) =>
+            {
+                preview.Cursor = controlBox.Checked ? Cursors.Hand : Cursors.Default;
+                if (controlBox.Checked) autoPreview.Checked = true;
+            };
+            sysTimer = new System.Windows.Forms.Timer { Interval = 10000 };
+            sysTimer.Tick += (s, e) => SysAsync();
+            sysTimer.Start();
 
             Shown += (s, e) =>
             {
@@ -291,8 +359,10 @@ namespace LanRemote
         {
             var c = Selected();
             if (c == null || !c.Trusted) return;
+            if (!IsOnline(c)) { previewInfo.Text = c.Name + " jest offline (ostatnio " + Ui.Ago(c.Seen) + ") - możesz spróbować go obudzić."; return; }
             if (Interlocked.Exchange(ref previewing, 1) == 1) return;
             string ip = c.Ip, name = c.Name;
+            double gx = 0, gy = 0, gw = 0, gh = 0, iw = 0, ih = 0;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 Image img = null;
@@ -303,6 +373,9 @@ namespace LanRemote
                     req["cmd"] = "screenshot"; req["max_width"] = 1400; req["quality"] = 70; req["no_track"] = true;
                     var r = client.Request(ip, req, 30);
                     img = Image.FromStream(new MemoryStream(Convert.FromBase64String(Proto.Str(r, "data", ""))));
+                    gx = Proto.Dbl(r, "screen_x", 0); gy = Proto.Dbl(r, "screen_y", 0);
+                    gw = Proto.Dbl(r, "screen_width", 0); gh = Proto.Dbl(r, "screen_height", 0);
+                    iw = img.Width; ih = img.Height;
                     text = name + "  (" + ip + ")   ekran " + Proto.Str(r, "screen_width", "") + "x" + Proto.Str(r, "screen_height", "") +
                            "   " + DateTime.Now.ToString("HH:mm:ss") + (Proto.Bool(r, "locked", false) ? "   [ZABLOKOWANY]" : "");
                 }
@@ -314,11 +387,166 @@ namespace LanRemote
                         Interlocked.Exchange(ref previewing, 0);
                         var sel = Selected();
                         if (sel == null || sel.Ip != ip) { if (img != null) img.Dispose(); return; }
-                        if (img != null) { var old = preview.Image; preview.Image = img; if (old != null) old.Dispose(); }
+                        if (img != null)
+                        {
+                            var old = preview.Image; preview.Image = img; if (old != null) old.Dispose();
+                            shotX = gx; shotY = gy; shotW = gw; shotH = gh; imgW = iw; imgH = ih; shotIp = ip;
+                        }
                         previewInfo.Text = text;
                     }));
                 }
                 catch { Interlocked.Exchange(ref previewing, 0); }
+            });
+        }
+
+        // ------------------------------------------------------------------ remote control
+        Point? ToRemote(Point p)
+        {
+            var c = Selected();
+            if (c == null || preview.Image == null || imgW <= 0 || shotIp != c.Ip) return null;
+            double ratio = Math.Min(preview.ClientSize.Width / imgW, preview.ClientSize.Height / imgH);
+            double offX = (preview.ClientSize.Width - imgW * ratio) / 2, offY = (preview.ClientSize.Height - imgH * ratio) / 2;
+            double ix = (p.X - offX) / ratio, iy = (p.Y - offY) / ratio;
+            if (ix < 0 || iy < 0 || ix >= imgW || iy >= imgH) return null;
+            return new Point((int)Math.Round(shotX + ix * shotW / imgW), (int)Math.Round(shotY + iy * shotH / imgH));
+        }
+
+        void SendClick(Point at, MouseButtons button, int count)
+        {
+            var p = ToRemote(at);
+            if (p == null) return;
+            var req = new Dictionary<string, object>();
+            req["cmd"] = "click"; req["x"] = p.Value.X; req["y"] = p.Value.Y; req["space"] = "screen"; req["count"] = count;
+            req["button"] = button == MouseButtons.Right ? "right" : button == MouseButtons.Middle ? "middle" : "left";
+            Act("click " + req["button"] + (count == 2 ? " x2" : "") + " @ " + p.Value.X + "," + p.Value.Y, req, true);
+        }
+
+        void SendType()
+        {
+            if (typeBox.Text.Length == 0) return;
+            var req = new Dictionary<string, object>();
+            req["cmd"] = "type"; req["text"] = typeBox.Text;
+            Act("type \"" + typeBox.Text + "\"", req, true);
+            typeBox.Clear();
+        }
+
+        void SendKeys()
+        {
+            if (keysBox.Text.Trim().Length == 0) return;
+            var req = new Dictionary<string, object>();
+            req["cmd"] = "keys"; req["keys"] = keysBox.Text.Trim();
+            Act("keys " + keysBox.Text.Trim(), req, true);
+        }
+
+        void PowerSelected(string action)
+        {
+            var req = new Dictionary<string, object>();
+            req["cmd"] = "power"; req["action"] = action;
+            Act("power " + action, req, true);
+        }
+
+        // runs a request for the selected PC in the background, logs it in the activity log, refreshes the preview
+        void Act(string desc, Dictionary<string, object> req, bool refresh)
+        {
+            var c = Selected();
+            if (c == null) return;
+            if (!IsOnline(c)) { statusLabel.Text = c.Name + " jest offline."; return; }
+            string ip = c.Ip, name = c.Name;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string err = null;
+                try { client.Request(ip, req, 60); }
+                catch (Exception ex) { err = ex.Message; }
+                ActivityLog.Write("[panel -> " + name + "] " + desc + (err != null ? "  ->  BLAD " + err : ""));
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (err != null) statusLabel.Text = name + ": " + err;
+                        if (refresh)
+                        {
+                            var t = new System.Windows.Forms.Timer { Interval = 400 };
+                            t.Tick += (s, e) => { t.Stop(); t.Dispose(); PreviewAsync(); };
+                            t.Start();
+                        }
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        void RunQuickCommand()
+        {
+            var c = Selected();
+            string command = cmdBox.Text.Trim();
+            if (c == null || command.Length == 0) return;
+            string ip = c.Ip, name = c.Name;
+            statusLabel.Text = "Uruchamiam na " + name + "...";
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string output;
+                try
+                {
+                    var req = new Dictionary<string, object>();
+                    req["cmd"] = "exec"; req["command"] = command; req["timeout_sec"] = 120;
+                    var r = client.Request(ip, req, 150);
+                    output = "exit code: " + Proto.Str(r, "exit_code", "?") + "\r\n\r\n" + Proto.Str(r, "stdout", "") +
+                             (Proto.Str(r, "stderr", "").Length > 0 ? "\r\n--- stderr ---\r\n" + Proto.Str(r, "stderr", "") : "");
+                }
+                catch (Exception ex) { output = "Błąd: " + ex.Message; }
+                ActivityLog.Write("[panel -> " + name + "] run_command " + command);
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        statusLabel.Text = "";
+                        var f = new Form { Text = name + ": " + command, Size = new Size(800, 500), StartPosition = FormStartPosition.CenterParent, Icon = Icon };
+                        var box = Ui.LogBox();
+                        box.Text = output.Replace("\r\n", "\n").Replace("\n", "\r\n");
+                        f.Controls.Add(box);
+                        f.Show(this);
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        void WakeSelected()
+        {
+            var c = Selected();
+            if (c == null) return;
+            var known = KnownComputers.Find(c.Host);
+            var macs = c.Macs.Count > 0 ? c.Macs : known != null ? known.Macs : new List<string>();
+            if (macs.Count == 0) { statusLabel.Text = c.Name + ": brak adresu MAC (agent starszy niż 1.1)."; return; }
+            int sent = client.Wake(macs);
+            ActivityLog.Write("[panel -> " + c.Name + "] wake-on-lan " + string.Join(",", macs));
+            statusLabel.Text = "Wysłano Wake-on-LAN do " + c.Name + " (" + sent + " pakietów). Start trwa zwykle 20-90 s.";
+        }
+
+        void SysAsync()
+        {
+            var c = Selected();
+            if (c == null || !IsOnline(c) || !c.Trusted) return;
+            if (Interlocked.Exchange(ref sysBusy, 1) == 1) return;
+            string ip = c.Ip;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                string text;
+                try
+                {
+                    var req = new Dictionary<string, object>();
+                    req["cmd"] = "sysinfo";
+                    var r = client.Request(ip, req, 15);
+                    int idle = Proto.Int(r, "user_idle_sec", -1);
+                    text = "CPU " + Proto.Str(r, "cpu_pct", "?") + "%   RAM " + Proto.Str(r, "ram_pct", "?") + "%" +
+                           (Proto.Has(r, "battery_pct") ? "   bateria " + Proto.Str(r, "battery_pct", "") + "%" : "") +
+                           "   użytkownik: " + (idle < 0 ? "?" : idle < 60 ? "AKTYWNY" : "bezczynny " + idle / 60 + " min") +
+                           "   okno: " + Proto.Str(r, "active_window", "-") +
+                           (LanClient.LastEncrypted ? "   🔒 szyfrowane" : "   ⚠ nieszyfrowane (stary agent)");
+                }
+                catch (Exception ex) { text = ex.Message.Contains("nieznane polecenie") ? "Stan systemu: agent starszy niż 1.1 - zaktualizuj." : ""; }
+                try { BeginInvoke(new Action(() => { Interlocked.Exchange(ref sysBusy, 0); var s = Selected(); if (s != null && s.Ip == ip) sysLabel.Text = text; })); }
+                catch { Interlocked.Exchange(ref sysBusy, 0); }
             });
         }
 

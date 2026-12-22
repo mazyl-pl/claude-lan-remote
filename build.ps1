@@ -42,9 +42,9 @@ Write-Host "Wersja $version -> $OutDir"
 New-Ico "$obj\agent.ico" ([System.Drawing.Color]::FromArgb(46, 160, 67))
 New-Ico "$obj\panel.ico" ([System.Drawing.Color]::FromArgb(47, 111, 235))
 
-& $csc /nologo /optimize+ /target:winexe /platform:anycpu /win32icon:"$obj\agent.ico" /out:"$agentDir\LanAgent.exe" $refs (Src 'Common','UiCommon','Agent','AgentUi')
+& $csc /nologo /optimize+ /target:winexe /platform:anycpu /win32icon:"$obj\agent.ico" /out:"$agentDir\LanAgent.exe" $refs (Src 'Common','UiCommon','Agent','AgentExtras','AgentUi')
 if ($LASTEXITCODE) { throw 'Kompilacja LanAgent nie powiodla sie' }
-& $csc /nologo /optimize+ /target:exe /platform:anycpu /out:"$obj\LanMcp.exe" $refs (Src 'Common','Client','Mcp')
+& $csc /nologo /optimize+ /target:exe /platform:anycpu /out:"$obj\LanMcp.exe" $refs (Src 'Common','Client','Mcp','McpExtras')
 if ($LASTEXITCODE) { throw 'Kompilacja LanMcp nie powiodla sie' }
 & $csc /nologo /optimize+ /target:winexe /platform:anycpu /win32icon:"$obj\panel.ico" /out:"$obj\LanPanel.exe" $refs (Src 'Common','Client','UiCommon','Panel')
 if ($LASTEXITCODE) { throw 'Kompilacja LanPanel nie powiodla sie' }

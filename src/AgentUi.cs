@@ -37,6 +37,8 @@ namespace LanRemote
 
             tray = new NotifyIcon { Icon = iconIdle, Visible = true, ContextMenuStrip = menu, Text = "LanRemote Agent" };
             tray.DoubleClick += (s, e) => ShowForm();
+            Agent.UiInvoker = invoker;
+            Agent.Balloon = (t, m) => { try { invoker.BeginInvoke(new Action(() => tray.ShowBalloonTip(10000, t, m, ToolTipIcon.Info))); } catch { } };
             tray.BalloonTipClicked += (s, e) => ShowForm();
             current = iconIdle;
 

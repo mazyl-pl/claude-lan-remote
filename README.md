@@ -19,9 +19,16 @@ You install a small agent on each PC you want to control. On your own PC, an MCP
 - **Zero-config discovery.** PCs show up automatically because agents answer a UDP broadcast.
 - **Commands.** Run PowerShell, pwsh or cmd and get stdout, stderr and the exit code, with a timeout.
 - **Screen and input.** Take screenshots of any monitor, with the cursor drawn in. Click, drag, scroll, type Unicode text, press key combos, and list or focus windows. This works because the agent runs inside the logged-in user's desktop session, which plain SSH and WinRM cannot reach.
-- **File transfer.** Upload and download files up to 200 MB.
+- **Zoom.** Capture a region of the previous screenshot, enlarged, to read small text and hit tiny buttons.
+- **File transfer and clipboard.** Upload and download files up to 200 MB. Read and write the clipboard (text, images, file lists).
+- **Talk to the person at the PC.** `ask_user` shows a question with buttons or a text box on the remote PC and returns the answer. `notify_user` shows a notification.
+- **System status.** CPU, RAM, disks, battery, the active window and how long the user has been idle, so Claude can tell whether someone is working.
+- **Processes.** List them with CPU and memory use, and force-close by PID or name.
+- **Power.** Lock, sleep, log off, restart or shut down (with a delay you can cancel). Wake remembered PCs with Wake-on-LAN.
+- **Fleet commands.** `run_command` with `computer: "*"` runs on every online PC in parallel.
+- **Encrypted traffic.** Each session uses AES-256 and HMAC-SHA256 keys derived from the shared token, and both sides prove they know the token.
 - **Visible and stoppable.** The controlled PC shows a tray icon: idle, being controlled, or paused. Its status window lists who connected and every action taken. One click pauses control.
-- **Controller panel.** One window shows the PCs on the LAN, live screen previews and a log of Claude's actions.
+- **Controller panel.** One window lists the PCs on the LAN, including remembered offline ones, and shows a live preview you can click into (remote mouse, typing, key combos). It also has quick commands, a status line, Wake-on-LAN and a log of Claude's actions.
 - **Agent auto-update.** After you rebuild, the panel and the MCP server push the new agent to outdated PCs. The agent verifies the SHA-256 hash, swaps its exe and restarts in about a second.
 - **Version check.** The panel and the MCP server tell you when a newer version is published on GitHub.
 - **No dependencies.** Plain C# 5, compiled with the `csc.exe` that ships with every Windows (.NET Framework 4.x). There is no Python, Node or NuGet. The agent installs from a single setup exe.
@@ -38,6 +45,12 @@ You install a small agent on each PC you want to control. On your own PC, an MCP
 | `type_text`, `press_keys` | Keyboard input (`ctrl+c`, `win+r`, ...) |
 | `list_windows`, `focus_window` | Window management |
 | `upload_file`, `download_file` | File transfer |
+| `system_status` | CPU, RAM, disks, battery, user idle time, active window |
+| `list_processes`, `kill_process` | Process management |
+| `get_clipboard`, `set_clipboard` | Clipboard |
+| `notify_user`, `ask_user` | Talk to the person at the remote PC |
+| `power` | Lock, sleep, log off, restart, shut down, cancel |
+| `wake_computer` | Wake-on-LAN |
 | `update_agents` | Push the newest agent build |
 
 ## Quick start
@@ -84,8 +97,9 @@ claude mcp add lan-remote --scope user -- "C:\path\to\dist\mcp\LanMcp.exe"
 
 This tool gives **full control** of every machine the agent runs on.
 
-- Requests are authenticated with HMAC-SHA256 challenge-response, using a shared 256-bit token. Agents also prove they know the token during discovery.
-- **Traffic is not encrypted.** Use it only on a network you trust, such as your home LAN. Never expose the ports to the internet.
+- Requests are authenticated in both directions with HMAC-SHA256 challenge-response, using a shared 256-bit token. Agents also prove they know the token during discovery.
+- Since 1.1, traffic is encrypted. Each session derives fresh AES-256 and HMAC keys from the token and both nonces. Messages are encrypt-then-MAC with a direction byte and a sequence number, so replayed or reordered messages are rejected. 1.0 agents use plaintext until they auto-update.
+- Use it only on a network you trust, such as your home LAN. Never expose the ports to the internet.
 - `LanRemoteSetup.exe` and `config.json` contain your token. Treat them like a password. `.gitignore` keeps them out of git.
 - The firewall rules are limited to the Private and Domain profiles.
 - The agent runs with the user's highest privileges, which means elevated for admin accounts. Self-update needs this.
@@ -116,8 +130,10 @@ install-agent.ps1  alternative script-based agent install
 src/Common.cs      protocol, HMAC, JSON helpers                (all)
 src/Client.cs      discovery, requests, auto-updater, GitHub check (MCP, panel)
 src/Agent.cs       agent: commands, screen, input, files, self-update
+src/AgentExtras.cs agent: system status, processes, clipboard, ask/notify, power
 src/AgentUi.cs     agent tray icon and status window
 src/Mcp.cs         stdio MCP server (JSON-RPC 2.0)
+src/McpExtras.cs   MCP tools added in 1.1
 src/Panel.cs       controller panel
 src/Setup.cs       single-file installer (embeds the agent and the token)
 ```
@@ -126,7 +142,8 @@ src/Setup.cs       single-file installer (embeds the agent and the token)
 
 - Windows only, on both the controller and the agents.
 - When the screen is locked or a UAC prompt is showing (the secure desktop), screenshots and input can't reach it.
-- No TLS yet. Contributions are welcome.
+- Wake-on-LAN must be enabled in the PC's BIOS/UEFI and network adapter, and usually works only over Ethernet.
+- The exe files are unsigned, so Windows SmartScreen warns on first run.
 
 ## Po polsku
 

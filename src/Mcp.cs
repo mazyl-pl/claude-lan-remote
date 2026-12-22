@@ -12,7 +12,7 @@ using System.Threading;
 
 namespace LanRemote
 {
-    public static class Mcp
+    public static partial class Mcp
     {
         static LanClient client;
         static AgentUpdater updater;
@@ -186,7 +186,7 @@ namespace LanRemote
                     case "upload_file": return Upload(a);
                     case "download_file": return Download(a);
                     case "update_agents": return UpdateAgents(a);
-                    default: return TextResult("Nieznane narzedzie: " + name, true);
+                    default: return CallToolExtra(name, a);
                 }
             }
             catch (Exception ex) { return TextResult("Blad: " + ex.Message, true); }
@@ -231,6 +231,7 @@ namespace LanRemote
 
         static Dictionary<string, object> RunCommand(Dictionary<string, object> a)
         {
+            if (IsMulti(Proto.Str(a, "computer", ""))) return RunMulti(a);
             var req = new Dictionary<string, object>();
             req["cmd"] = "exec";
             req["command"] = Proto.Str(a, "command", "");
@@ -254,7 +255,7 @@ namespace LanRemote
         {
             var req = new Dictionary<string, object>();
             req["cmd"] = "screenshot";
-            foreach (var k in new[] { "monitor", "max_width", "format", "quality" }) if (Proto.Has(a, k)) req[k] = a[k];
+            foreach (var k in new[] { "monitor", "max_width", "format", "quality", "region_x", "region_y", "region_w", "region_h", "zoom", "space" }) if (Proto.Has(a, k)) req[k] = a[k];
             var r = Request(Proto.Str(a, "computer", ""), req, 60);
             var img = new Dictionary<string, object>();
             img["type"] = "image";
@@ -410,7 +411,7 @@ namespace LanRemote
     }
 
     // ====================================================================== tool schemas
-    static class Tools
+    static partial class Tools
     {
         static Dictionary<string, object> Prop(string type, string desc)
         {
@@ -461,18 +462,25 @@ namespace LanRemote
             list.Add(Tool("computer_info", "OS, user, elevation, lock state and monitor layout of a computer.", P(), "computer"));
             list.Add(Tool("run_command",
                 "Run a command on a remote computer in the logged-in user's session and return stdout/stderr/exit code. " +
-                "PowerShell by default. Non-interactive: do not start programs that wait for input; to launch a GUI app use Start-Process.",
+                "PowerShell by default. Non-interactive: do not start programs that wait for input; to launch a GUI app use Start-Process. " +
+                "computer may also be \"*\" (all online PCs) or a comma-separated list - the command then runs on all of them in parallel.",
                 P("command", Prop("string", "Command or script to run."),
                   "shell", shell,
                   "cwd", Prop("string", "Working directory (default: user profile)."),
                   "timeout_sec", Prop("integer", "Kill after this many seconds (default 120, max 3600).")),
                 "computer", "command"));
             list.Add(Tool("screenshot",
-                "Capture the remote screen (primary monitor by default) with the mouse cursor drawn in. Coordinates of later click/move/drag/scroll calls refer to this image.",
+                "Capture the remote screen (primary monitor by default) with the mouse cursor drawn in. Coordinates of later click/move/drag/scroll calls refer to this image. To read small text or hit small buttons, zoom in by passing region_x/y/w/h from the current screenshot; later clicks then refer to the zoomed image.",
                 P("monitor", Prop("integer", "Monitor index from computer_info; omit for the primary monitor, -1 for all monitors."),
                   "max_width", Prop("integer", "Downscale to this width (default 1600)."),
                   "format", fmt,
-                  "quality", Prop("integer", "JPEG quality 20-100 (default 75).")),
+                  "quality", Prop("integer", "JPEG quality 20-100 (default 75)."),
+                  "region_x", Prop("number", "Zoom: left of a region in the previous screenshot's pixels (with region_y/w/h)."),
+                  "region_y", Prop("number", "Zoom: top of the region."),
+                  "region_w", Prop("number", "Zoom: region width."),
+                  "region_h", Prop("number", "Zoom: region height."),
+                  "zoom", Prop("number", "Max enlargement of a small region (default 2)."),
+                  "space", Space()),
                 "computer"));
             list.Add(Tool("click", "Click the mouse. With x/y it moves there first; without, clicks at the current position.",
                 P("x", Prop("number", "X in screenshot pixels."), "y", Prop("number", "Y in screenshot pixels."),
@@ -511,6 +519,7 @@ namespace LanRemote
             list.Add(Tool("download_file", "Copy a file from the remote computer to this PC (max 200 MB).",
                 P("remote_path", Prop("string", "Path on the remote PC."), "local_path", Prop("string", "Destination path on this PC.")),
                 "computer", "remote_path", "local_path"));
+            list.AddRange(ExtraDefinitions());
             return list;
         }
     }
